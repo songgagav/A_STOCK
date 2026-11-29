@@ -6,11 +6,13 @@
 (重复触发/重复日期由目标脚本或 h5i 单调追加跳过).
 
 窗口 (参考数据商典型更新时刻, 均保守延后避免源未就绪):
-  15:45  日线主链同步; 双缺口时才允许 Baostock 回补
-  16:40  当日估值快照 (东财; 东财不可达时失败并记录, 下轮/次日重试)
-  16:45  北向资金 (northbound_sync, 若滞后)
-  17:20  两融 (margin_sync, 若滞后且通道可用)
-  19:10  收盘主流程由主 daemon 触发 (见 daemon.py, 已后移至 19:10)
+  06:30-09:00  重试上一已收盘交易日的日线/估值/北向/两融缺口
+  15:45         日线主链同步; 双缺口时才允许 Baostock 回补
+  16:40         估值快照 (东财不可达时用腾讯源)
+  16:45         北向资金 (northbound_sync, 若滞后)
+  16:50         收盘板块资金流快照 (不在盘前给即时值盖当天日期)
+  17:20         两融 (深/京 T+1 缺腿按节流重试)
+  19:10         收盘主流程由主 daemon 触发 (见 daemon.py)
 
 用法:  python src/data_update_daemon.py             # 常驻
        python src/data_update_daemon.py --once      # 立即执行一轮
@@ -118,6 +120,15 @@ def _run_once(stage: str, args: list[str], day: str | None = None) -> dict:
                 "decode_ok": r.stdout is not None}
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "stage": stage, "day": day, "err": str(e)[:200]}
+
+
+def _json_stage_payload(result: dict) -> dict:
+    """从已截取的子进程 stdout 读取结构化成功回执, 不只信退出码."""
+    try:
+        value = json.loads(result.get("out") or "")
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
 
 
 def _primary_daily_sync() -> dict:
@@ -267,6 +278,27 @@ _EVENING = (16 * 60, 22 * 60 + 30)
 _MORNING = (6 * 60 + 30, 9 * 60)
 
 
+def _daily_window_open(minute: int) -> bool:
+    """盘前允许重试上一交易日的日线缺口, 盘后继续走常规主链窗口."""
+    morning_start, morning_end = _MORNING
+    return morning_start <= minute <= morning_end or minute >= T_DAILY
+
+
+def _in_morning_window(minute: int) -> bool:
+    return _MORNING[0] <= minute <= _MORNING[1]
+
+
+def _is_official_trading_day(day: str | date | None = None) -> bool:
+    """只在官方日历确认的交易日采集当日资金流快照。"""
+    try:
+        import trading_calendar as _TC
+        provenance = _TC.calendar_provenance()
+        return (provenance.get("strength") == "official"
+                and _TC.is_trading_day(day or date.today()))
+    except Exception:
+        return False
+
+
 def _in_publish_windows() -> bool:
     m = _now_min()
     return any(lo <= m <= hi for lo, hi in (_EVENING, _MORNING))
@@ -290,6 +322,20 @@ def _mark_fail(st: dict, stage: str) -> None:
     st.setdefault("fail", {})[stage] = datetime.now().isoformat()
 
 
+def _sync_northbound() -> dict:
+    """续更已发布的完整北向/南向汇总日, 保留源端的空值语义."""
+    try:
+        import northbound_sync
+        result = northbound_sync.sync_northbound()
+        return {"ok": result.get("ok") is True, "stage": "northbound",
+                "day": result.get("reported_day"),
+                "out": json.dumps(result, ensure_ascii=False, default=str),
+                "err": result.get("error") or ""}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "stage": "northbound",
+                "err": f"{type(exc).__name__}: {str(exc)[:200]}"}
+
+
 def run_round(force: bool = False) -> dict:
     st = _state()
     today = datetime.now().strftime("%Y-%m-%d")
@@ -299,8 +345,13 @@ def run_round(force: bool = False) -> dict:
     def after(T: int) -> bool:
         return force or t0 >= T
 
-    # 1) 日线主链优先 + 双缺口时的 Baostock 回补 (15:45 后)
-    if after(T_DAILY) and _due(st, "daily", force):
+    premarket = _in_morning_window(t0)
+
+    # 1) 日线主链优先 + 双缺口时的 Baostock 回补 (盘前/15:45 后)
+    daily_premarket_done = (
+        premarket and st.get("daily_premarket_success_day") == today and not force)
+    if ((force or _daily_window_open(t0)) and not daily_premarket_done
+            and _due(st, "daily", force)):
         import backfill_trigger as _BT
         out["daily"] = run_daily_completion(
             primary_runner=_primary_daily_sync,
@@ -311,11 +362,13 @@ def run_round(force: bool = False) -> dict:
         )
         if out["daily"].get("ok"):
             st["daily_success_day"] = today
+            if premarket:
+                st["daily_premarket_success_day"] = today
             (st.get("fail") or {}).pop("daily", None)
         else:
             _mark_fail(st, "daily")
-    # 2) 估值快照 (16:40 后; 东财全市场接口 2026-09-08 起被反爬断连, 改用腾讯 qt.gtimg 源)
-    if after(T_VALU):
+    # 2) 估值快照 (16:40 后/盘前补上个已收盘日; 腾讯 qt.gtimg 源)
+    if after(T_VALU) or premarket:
         d = _valu_stale_day()
         if d:
             key = f"valuation:{d}"
@@ -326,22 +379,61 @@ def run_round(force: bool = False) -> dict:
                     (st.get("fail") or {}).pop("valuation", None)
                 else:
                     _mark_fail(st, "valuation")
-    # 3) 板块资金流快照 (16:50 后; 同日幂等, 失败节流重试)
-    if after(T_MF) and _due(st, "money_flow", force):
-        out["money_flow"] = _run_once("money_flow", ["src/money_flow_sync.py", "sync"])
-        if out["money_flow"]["ok"]:
+    # 3) 北向/南向汇总 (16:45 后或盘前; 只按源端完整交易日追加)
+    northbound_window = force or premarket or t0 >= T_NB
+    northbound_premarket_done = (
+        premarket and st.get("northbound_premarket_success_day") == today and not force)
+    northbound_close_done = (
+        t0 >= T_NB and st.get("northbound_close_success_day") == today and not force)
+    if (northbound_window and not northbound_premarket_done
+            and not northbound_close_done and _due(st, "northbound", force)):
+        out["northbound"] = _sync_northbound()
+        if out["northbound"].get("ok"):
+            (st.get("fail") or {}).pop("northbound", None)
+            if premarket:
+                st["northbound_premarket_success_day"] = today
+            elif t0 >= T_NB:
+                st["northbound_close_success_day"] = today
+        else:
+            _mark_fail(st, "northbound")
+
+    # 4) 板块资金流快照 (只在收盘发布窗口采集; 强制刷新可能存在的盘前占位快照)
+    money_flow_close_done = (
+        st.get("money_flow_close_success_day") == today and not force)
+    if (t0 >= T_MF and _is_official_trading_day(today)
+            and not money_flow_close_done and _due(st, "money_flow", force)):
+        out["money_flow"] = _run_once(
+            "money_flow", ["src/money_flow_sync.py", "sync", "--force"])
+        payload = _json_stage_payload(out["money_flow"])
+        if out["money_flow"]["ok"] and payload.get("ok") is True:
+            st["money_flow_close_success_day"] = today
             (st.get("fail") or {}).pop("money_flow", None)
         else:
+            out["money_flow"]["ok"] = False
+            if not out["money_flow"].get("err"):
+                out["money_flow"]["err"] = payload.get("error") or "缺少 ok=true 的资金流回执"
             _mark_fail(st, "money_flow")
-    # 4) 两融 (17:20 后且处于发布窗口; margin_sync 自带幂等/水位; 深京 T+1 次日自愈)
-    if after(T_MARGIN) and (force or _in_publish_windows()) and _due(st, "margin", force):
+    # 5) 两融 (17:20 后或盘前重试; 深京 T+1 缺腿按节流继续重试)
+    margin_premarket_done = (
+        premarket and st.get("margin_premarket_success_day") == today and not force)
+    margin_window = (force or premarket or
+                     (t0 >= T_MARGIN and _in_publish_windows()))
+    if (margin_window and not margin_premarket_done
+            and _due(st, "margin", force)):
         out["margin"] = _run_once("margin", ["src/margin_sync.py", "sync", "--days", "2"])
-        _o = out["margin"].get("out") or ""
-        # 成功判定: 退出码 0 且无缺腿(缺腿=SSE/深/京当日未发布, 视为未完成以便节流续试)
-        incomplete = '"missing_legs": {' not in _o or '"missing_legs": {}' in _o
-        if out["margin"]["ok"] and incomplete:
+        payload = _json_stage_payload(out["margin"])
+        missing_legs = payload.get("missing_legs")
+        complete = (payload.get("ok") is True
+                    and isinstance(missing_legs, dict) and not missing_legs)
+        # 缺腿或结构化失败都保持 retryable, 不能只凭子进程退出码标为成功。
+        if out["margin"]["ok"] and complete:
             (st.get("fail") or {}).pop("margin", None)
+            if premarket:
+                st["margin_premarket_success_day"] = today
         else:
+            out["margin"]["ok"] = False
+            if not out["margin"].get("err"):
+                out["margin"]["err"] = payload.get("error") or "两融缺腿或缺少完整成功回执"
             _mark_fail(st, "margin")
     if force or t0 >= T_CLOSE_HINT:
         out["_note"] = "收盘主流程由 daemon.py 在收盘窗口执行 (见 daemon.py)"
@@ -367,7 +459,8 @@ def main() -> None:
         # console encodings even when result strings contain arrows or paths.
         print(json.dumps(rep, ensure_ascii=True, indent=2, default=str))
         return
-    _log(f"启动 (interval={INTERVAL_S}s) 窗口: 日线15:45 / 估值16:40 / 收盘由主daemon")
+    _log(f"启动 (interval={INTERVAL_S}s) 窗口: 盘前数据补查 / 日线15:45 / "
+         "估值16:40 / 北向16:45 / 资金流16:50 / 两融17:20")
     while True:
         try:
             rep = run_round()
