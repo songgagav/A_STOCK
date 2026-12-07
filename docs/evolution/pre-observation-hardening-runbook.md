@@ -28,7 +28,19 @@ Use an explicit authoritative trading-calendar session, with its source/version 
 
 At close, preserve explicit snapshot, daily market, positions, orders, fills, and review artifacts. Their hashes belong to the day's immutable Evidence Bundle, while the stable lineage and epoch remain constant. Use canonical fills for simulated/realized cost calculations. Missing fills remain missing/not_applicable/blocked, never fabricated realized costs.
 
-Verify each finalized bundle and append an explicit OOS day input. Review production differences against the frozen baseline, including the explanation for any allowed correctness difference. Count only days satisfying the taskbook's complete qualification criteria. A missing/degraded/blocked day remains visibly classified; it cannot be replaced by a historical replay to manufacture a consecutive window.
+Verify each finalized bundle and append an explicit OOS day input. Review production differences against the frozen baseline, including the explanation for any allowed correctness difference. Count only days satisfying the qualification criteria, including the non-critical degradation policy below. Missing, degraded and blocked evidence remains visibly classified; a historical replay cannot manufacture a consecutive window.
+
+### Non-critical data degradation in observation review
+
+The observation reviewer may qualify a real session with non-critical degraded data only when the review demonstrates that the degradation did not affect strategy decisions. This is an evidence classification policy, not a change to runtime gates, strategy behavior, risk controls, or the five-session promotion requirement.
+
+- Identify each affected data item, symbol, time window, source, freshness, fallback and reason. Trace it to every applicable consumer: selection and factors, ranking, target construction, portfolio valuation, risk and stop decisions, order sizing, matching and fill pricing. Preserve the relevant source and decision artifacts and hashes, and record the reviewer and evidence references.
+- Classify the degradation as non-critical only when evidence demonstrates that the affected input was not consumed by any decision or execution path during the relevant interval, or that an independent valid input was actually used and all applicable contracts passed. Missing evidence, an empty error, a running service, or the absence of a visible trade is not proof of non-use.
+- If decision-critical data is invalid, stale, missing, or untrustworthy, the affected decision must not be treated as valid for qualification. If the impact cannot be established, classify the day as degraded and not counted pending review. If an affected decision is confirmed, classify it as not qualified. Existing runtime and risk behavior remains unchanged by this review policy.
+- A missing quote for an unused symbol can be non-critical when its non-use is evidenced. A reference price used for a held position, risk decision, target adjustment or simulated fill requires an impact review and cannot be described as realtime; if it affected a decision, the day does not qualify under this policy.
+- A verified absence of orders or fills is `not_applicable` for per-fill costs, not a fabricated zero or a realized cost. A future return not yet mature is `pending_maturity`, not a failure. A prior-session selection is not automatically invalid: verify that its age and provenance satisfy the applicable strategy contract.
+
+Record each day as qualified (including any proven non-critical degradation), degraded/not counted pending evidence, or not qualified. A non-counted actual trading session breaks a consecutive qualified-session window; do not backfill it with a replay. Preserve prior evidence and classification history rather than silently rewriting them. The promotion ledger's no-unexplained-differences and human approval requirements remain in force.
 
 ## Window completion
 

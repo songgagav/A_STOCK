@@ -263,7 +263,7 @@ def test_run_round_persists_primary_fallback_receipt(tmp_path, monkeypatch):
         lambda stage, args, day=None: {
             "ok": True,
             "stage": stage,
-            "out": '{"missing_legs": {}}',
+            "out": '{"ok": true, "missing_legs": {}}',
         },
     )
 
@@ -273,6 +273,158 @@ def test_run_round_persists_primary_fallback_receipt(tmp_path, monkeypatch):
     assert '"last_round"' in saved
     assert '"daily"' in saved
     assert '"20261026"' in saved
+
+
+@pytest.mark.parametrize("minute, expected", [
+    (8 * 60 + 15, True),
+    (9 * 60, True),
+    (9 * 60 + 1, False),
+    (15 * 60 + 44, False),
+    (15 * 60 + 45, True),
+])
+def test_daily_stage_runs_in_premarket_and_after_close_only(minute, expected):
+    assert D._daily_window_open(minute) is expected
+
+
+def test_premarket_round_retries_published_data_stages_once(tmp_path, monkeypatch):
+    mark = tmp_path / "data_update_last.json"
+    monkeypatch.setattr(D, "MARK", str(mark))
+    monkeypatch.setattr(D, "_now_min", lambda: 8 * 60 + 15)
+    monkeypatch.setattr(D, "_primary_daily_sync", lambda: _primary_result(
+        engine_day="2026-10-26", h5i_day="2026-10-26"))
+    monkeypatch.setattr(D, "run_daily_completion", lambda **kwargs: {"ok": True})
+    monkeypatch.setattr(D, "_valu_stale_day", lambda: "2026-10-26")
+    events = []
+    monkeypatch.setattr(
+        D, "_sync_northbound",
+        lambda: events.append("northbound") or {"ok": True}, raising=False)
+
+    def run_once(stage, args, day=None):
+        events.append(stage)
+        out = '{"ok": true, "missing_legs": {}}' if stage == "margin" else ""
+        return {"ok": True, "stage": stage, "day": day, "out": out}
+
+    monkeypatch.setattr(D, "_run_once", run_once)
+    D.run_round()
+    D.run_round()
+
+    assert events == ["valuation", "northbound", "margin"]
+    saved = json.loads(mark.read_text(encoding="utf-8"))
+    assert saved["daily_premarket_success_day"] == D.datetime.now().strftime("%Y-%m-%d")
+    assert saved["northbound_premarket_success_day"] == D.datetime.now().strftime("%Y-%m-%d")
+    assert saved["margin_premarket_success_day"] == D.datetime.now().strftime("%Y-%m-%d")
+
+
+def test_money_flow_does_not_capture_before_close_publish_window(tmp_path, monkeypatch):
+    mark = tmp_path / "data_update_last.json"
+    monkeypatch.setattr(D, "MARK", str(mark))
+    monkeypatch.setattr(D, "_now_min", lambda: 8 * 60 + 15)
+    monkeypatch.setattr(D, "_primary_daily_sync", lambda: _primary_result(
+        engine_day="2026-10-26", h5i_day="2026-10-26"))
+    monkeypatch.setattr(D, "run_daily_completion", lambda **kwargs: {"ok": True})
+    monkeypatch.setattr(D, "_valu_stale_day", lambda: None)
+    calls = []
+    monkeypatch.setattr(
+        D, "_sync_northbound", lambda: {"ok": True}, raising=False)
+    monkeypatch.setattr(
+        D, "_run_once",
+        lambda *args, **kwargs: calls.append(args) or {
+            "ok": True, "out": '{"ok": true, "missing_legs": {}}'})
+
+    D.run_round(force=True)
+
+    assert all(args[0] != "money_flow" for args in calls)
+
+
+def test_money_flow_refreshes_once_after_close_even_if_premarket_row_exists(
+        tmp_path, monkeypatch):
+    mark = tmp_path / "data_update_last.json"
+    monkeypatch.setattr(D, "MARK", str(mark))
+    monkeypatch.setattr(D, "_now_min", lambda: 17 * 60)
+    monkeypatch.setattr(D, "_primary_daily_sync", lambda: _primary_result(
+        engine_day="2026-10-26", h5i_day="2026-10-26"))
+    monkeypatch.setattr(D, "run_daily_completion", lambda **kwargs: {"ok": True})
+    monkeypatch.setattr(D, "_valu_stale_day", lambda: None)
+    monkeypatch.setattr(
+        D, "_sync_northbound", lambda: {"ok": True}, raising=False)
+    monkeypatch.setattr(D, "_is_official_trading_day", lambda day=None: True,
+                        raising=False)
+    calls = []
+
+    def run_once(stage, args, day=None):
+        calls.append((stage, args))
+        return {"ok": True, "stage": stage, "day": day,
+                "out": '{"ok": true, "missing_legs": {}}'}
+
+    monkeypatch.setattr(D, "_run_once", run_once)
+    D.run_round()
+    D.run_round()
+
+    money_flow = [args for stage, args in calls if stage == "money_flow"]
+    assert len(money_flow) == 1
+    assert "--force" in money_flow[0]
+
+
+def test_money_flow_does_not_label_weekend_snapshot_as_trade_day(
+        tmp_path, monkeypatch):
+    mark = tmp_path / "data_update_last.json"
+    monkeypatch.setattr(D, "MARK", str(mark))
+    monkeypatch.setattr(D, "_now_min", lambda: 17 * 60)
+    monkeypatch.setattr(D, "_is_official_trading_day", lambda day=None: False,
+                        raising=False)
+    monkeypatch.setattr(D, "_primary_daily_sync", lambda: _primary_result(
+        engine_day="2026-10-26", h5i_day="2026-10-26"))
+    monkeypatch.setattr(D, "run_daily_completion", lambda **kwargs: {"ok": True})
+    monkeypatch.setattr(D, "_valu_stale_day", lambda: None)
+    monkeypatch.setattr(D, "_sync_northbound", lambda: {"ok": True}, raising=False)
+    calls = []
+    monkeypatch.setattr(
+        D, "_run_once",
+        lambda stage, args, day=None: calls.append(stage) or {
+            "ok": True, "stage": stage,
+            "out": '{"ok": true, "missing_legs": {}}',
+        })
+
+    result = D.run_round()
+
+    assert "money_flow" not in result
+    assert "money_flow" not in calls
+
+
+@pytest.mark.parametrize("stage, minute, day, output", [
+    ("margin", 8 * 60 + 15, None, '{"ok": false, "error": "source unavailable"}'),
+    ("money_flow", 17 * 60, None, '{"ok": false, "error": "source unavailable"}'),
+])
+def test_auxiliary_stage_json_failure_remains_retryable(
+        tmp_path, monkeypatch, stage, minute, day, output):
+    mark = tmp_path / "data_update_last.json"
+    monkeypatch.setattr(D, "MARK", str(mark))
+    monkeypatch.setattr(D, "_now_min", lambda: minute)
+    monkeypatch.setattr(D, "_primary_daily_sync", lambda: _primary_result(
+        engine_day="2026-10-26", h5i_day="2026-10-26"))
+    monkeypatch.setattr(D, "run_daily_completion", lambda **kwargs: {"ok": True})
+    monkeypatch.setattr(D, "_valu_stale_day", lambda: None)
+    monkeypatch.setattr(
+        D, "_sync_northbound", lambda: {"ok": True}, raising=False)
+    if stage == "money_flow":
+        monkeypatch.setattr(D, "_is_official_trading_day", lambda day=None: True,
+                            raising=False)
+    monkeypatch.setattr(
+        D, "_run_once",
+        lambda called_stage, args, day=None: {
+            "ok": True, "stage": called_stage, "day": day,
+            "out": output if called_stage == stage else '{"ok": true, "missing_legs": {}}',
+        },
+    )
+
+    result = D.run_round()
+
+    saved = json.loads(mark.read_text(encoding="utf-8"))
+    assert result[stage]["ok"] is False
+    assert stage in saved["fail"]
+    marker = ("margin_premarket_success_day" if stage == "margin"
+              else "money_flow_close_success_day")
+    assert saved.get(marker) is None
 
 
 def test_backfill_timeout_preserves_subprocess_output_for_diagnosis(monkeypatch):
@@ -407,7 +559,7 @@ def test_daily_failure_receipt_survives_later_round_without_daily_stage(
         lambda stage, args, day=None: {
             "ok": True,
             "stage": stage,
-            "out": '{"missing_legs": {}}',
+            "out": '{"ok": true, "missing_legs": {}}',
         },
     )
 
